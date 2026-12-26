@@ -1308,6 +1308,10 @@ test('a pre-1c-2 store migrates in place and legacy rows aggregate honestly', as
   // single-class attribution rule.
   const { DatabaseSync } = await import('node:sqlite');
   const path = `${process.env.TMPDIR || '/tmp'}/sr-migrate-${randomUUID()}.db`;
+  // The stats window is rolling (received_at >= now - days), so the legacy
+  // fixture must sit inside it: pinning absolute dates here made the test
+  // start failing seven days after the date was written.
+  const legacyAt = new Date(Date.now() - 86_400_000).toISOString();
   const old = new DatabaseSync(path);
   old.exec(`CREATE TABLE events (
     event_id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, ts TEXT NOT NULL,
@@ -1317,8 +1321,8 @@ test('a pre-1c-2 store migrates in place and legacy rows aggregate honestly', as
     related_event_id TEXT, device_id TEXT, agent_version TEXT NOT NULL, subject TEXT,
     received_at TEXT NOT NULL)`);
   old.prepare(`INSERT INTO events VALUES (?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-    'legacy-1', '2026-12-19T00:00:00.000Z', 'chatgpt.com', 'ChatGPT', 'paste', 'blocked',
-    JSON.stringify({ aadhaar: 1 }), 1, 1, 100, null, null, null, 'dev', '0.4.0', null, '2026-12-19T00:00:00.000Z'
+    'legacy-1', legacyAt, 'chatgpt.com', 'ChatGPT', 'paste', 'blocked',
+    JSON.stringify({ aadhaar: 1 }), 1, 1, 100, null, null, null, 'dev', '0.4.0', null, legacyAt
   );
   old.close();
 
@@ -1326,7 +1330,7 @@ test('a pre-1c-2 store migrates in place and legacy rows aggregate honestly', as
   const store = openStore(path);
   store.insertEvents([
     makeEvent({
-      ts: '2026-12-20T00:00:00.000Z',
+      ts: new Date(Date.now() - 60_000).toISOString(),
       classes: { pan: 2, email: 1 },
       strongClasses: { pan: 1, email: 1 },
     }),
@@ -1334,7 +1338,7 @@ test('a pre-1c-2 store migrates in place and legacy rows aggregate honestly', as
     // carries it and reads it back.
     makeEvent({
       eventId: 'migrated-sub',
-      ts: '2026-12-20T00:00:01.000Z',
+      ts: new Date(Date.now() - 30_000).toISOString(),
       type: 'upload',
       classes: {},
       totalIdentifiers: 0,
