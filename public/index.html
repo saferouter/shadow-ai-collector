@@ -40,8 +40,11 @@
         </thead>
         <tbody id="by-class"></tbody>
       </table>
-      <p class="muted small">* Events carry one strong-identifier total, not per-class counts;
-        this column sums it over events containing the class — triage signal, not exact attribution.</p>
+      <p class="muted small">* Per-class strong counts come from the events' optional
+        per-class split (<code>strongClasses</code>). For older events that predate the split,
+        a single-class event attributes its event-level strong total to its one class; a
+        multi-class legacy event keeps its total at event level only — under-reported at
+        class level, never inflated.</p>
     </section>
 
     <section>

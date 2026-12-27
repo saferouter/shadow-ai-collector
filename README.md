@@ -107,10 +107,16 @@ Shared bearer tokens are convenient for initial deployments but not ideal for
 managing a fleet of browser agents. The optional enrollment mechanism
 provides:
 
-- One-time enrollment invitations.
-- Per-browser-profile credentials, individually revocable.
+- One-time enrollment invitations. Invitations are **single-use by
+  default** (`maxUses` on mint) — a use-limited invitation cannot mint
+  additional credentials once spent.
+- Per-browser-profile credentials, individually revocable. Revoking a
+  device also revokes the invitation that enrolled it.
 - Device inventory with last-seen information and agent-version tracking.
-- Controlled re-enrollment after revocation.
+- Controlled re-enrollment after revocation. Replacing a live device's
+  credential requires the device's **current credential** (or an
+  administrator's `allow-reenrollment` for a revoked device), so an
+  invitation plus a known device id cannot take a device over.
 
 Credentials are stored as hashes; the plaintext device credential is shown
 only once, during enrollment. Shared-token authentication remains supported
@@ -125,7 +131,9 @@ reason and a policy reference, and record the name of the decision maker.
 
 Approved decisions require a review deadline. Expired approvals are treated
 as requiring review rather than remaining indefinitely effective (the stored
-record is never rewritten by expiry).
+record is never rewritten by expiry). Every revision is appended to a
+decision history (`GET /api/decisions/:id/history`), so who decided what
+before the current record is preserved.
 
 These endpoints provide a basic governance record, not a complete enterprise
 approval workflow or authenticated multi-user administration system.
@@ -320,8 +328,8 @@ fail closed: with no `SAM_ADMIN_TOKEN` configured they answer 403.
 | Method & path   | Purpose                                                              |
 | --------------- | -------------------------------------------------------------------- |
 | `OPTIONS /events` | CORS preflight, answered without auth: 204, `Access-Control-Allow-Origin: *`, allowed headers `authorization, content-type`. |
-| `POST /events`    | Event ingestion. Bearer auth when `SAM_TOKEN` is set. Bodies over 1 MB are rejected with 413. Rate limited to `SAM_RATE_EVENTS` events per key per minute (fixed window, in memory) — a batch that would cross it gets 429 + `Retry-After` and nothing is stored or consumed; the key is the presented token, so a device still on the previous token during rotation has its own bucket. |
-| `POST /enroll`    | Optional device enrollment: enrollment token in the `Authorization` header, body `{schemaVersion, platform, deviceId, agentVersion}`. Answers `{schemaVersion:1, credential}` (shown once) or 401/403. The credential then works as the `POST /events` bearer in place of the shared token. |
+| `POST /events`    | Event ingestion. Bearer auth when `SAM_TOKEN` is set. Bodies over 1 MB are rejected with 413. Rate limited to `SAM_RATE_EVENTS` events per key per minute (fixed window, in memory) — every event in a batch is charged, valid or invalid, and a recorded heartbeat counts as one; a batch that would cross the cap gets 429 + `Retry-After` and nothing is stored. The key is the presented token, so a device still on the previous token during rotation has its own bucket (in open-ingest mode all clients share one bucket). Once a device id is enrolled, the shared token can no longer report events or heartbeats for it — the device's own credential is required. |
+| `POST /enroll`    | Optional device enrollment: enrollment token in the `Authorization` header, body `{schemaVersion, platform, deviceId, agentVersion}` (`deviceId` at most 128 chars, as in events). Answers `{schemaVersion:1, credential}` (shown once) or 401/403. Re-enrolling an already-enrolled, non-revoked device requires the body to carry the device's **current credential**; a spent or revoked invitation is refused. The credential then works as the `POST /events` bearer in place of the shared token. |
 | `GET /health`     | `{"ok":true}`.                                                       |
 
 ### Administration
@@ -330,23 +338,24 @@ All administration endpoints require the admin bearer token.
 
 | Method & path                          | Purpose                     |
 | -------------------------------------- | --------------------------- |
-| `GET / POST /api/enrollment-tokens`     | List or create enrollment invitations. `POST {note, ttlDays}` returns the plaintext token **once**. |
+| `GET / POST /api/enrollment-tokens`     | List or create enrollment invitations. `POST {note, ttlDays, maxUses}` returns the plaintext token **once**. Invitations are single-use by default; `maxUses` (1–1000) raises the limit. The listing shows `uses`/`maxUses`/`exhausted`. |
 | `POST /api/enrollment-tokens/:id/revoke` | Revoke an invitation.      |
 | `GET /api/devices`                      | Device inventory: id, platform, agent version, enrolled / last seen / revoked / re-enrolled. Never credential material. |
-| `POST /api/devices/:id/revoke`          | Revoke a device credential — it stops authenticating immediately. The device's row is kept so fleet history is not silently rewritten. |
+| `POST /api/devices/:id/revoke`          | Revoke a device credential — it stops authenticating immediately, and the invitation that enrolled the device is revoked with it. The device's row is kept so fleet history is not silently rewritten. |
 | `POST /api/devices/:id/allow-reenrollment` | Permit one re-enrollment of a revoked device. |
 | `GET /api/heartbeats`                   | Last liveness ping per device: `{deviceId, agentVersion, firstSeenAt, lastSeenAt}`. |
-| `GET / POST /api/decisions`             | List or create governance decisions over exception requests. `GET` lists with the *effective* status (an expired approval reports `reviewing`; `storedStatus` keeps `approved`). `POST {subject:{kind,key}, status, owner, reviewDue, reason, policyRef, decidedBy}` — `reviewDue` is required on `approved`. |
-| `GET / POST /api/decisions/:id`         | Read or update one decision. |
+| `GET / POST /api/decisions`             | List or create governance decisions over exception requests. `GET` lists with the *effective* status (an expired approval reports `reviewing`; `storedStatus` keeps `approved`). `POST {subject:{kind,key}, status, owner, reviewDue, reason, policyRef, decidedBy}` — `reviewDue` is required on `approved` and must be a real calendar date. |
+| `GET / POST /api/decisions/:id`         | Read or update one decision. Updates may change the subject; every revision is appended to the history. |
+| `GET /api/decisions/:id/history`        | Every revision of a decision, oldest first — the audit trail behind the current record. |
 
 ### Reporting and analytics
 
 | Method & path      | Purpose                                            |
 | ------------------ | -------------------------------------------------- |
 | `GET /api/stats?days=30` | Aggregated activity over the window (1–365 days): totals, fixed `last24h`/`last7d` windows, `byDay`, `bySite`, `byClass`, and ingest rejection counters. Windows measure `received_at` (collector arrival — the same clock retention uses, so a skewed reporter clock cannot hide events the store keeps); `byDay` buckets by each event's own `ts`. |
-| `GET /api/events?limit=50&action=blocked` | Newest-first event search; `limit` capped at 500; filters `action`, `type`, `flagged=1` (blocked or exception-request) combine. Returns a bare JSON array. |
-| `GET /api/events.csv`  | CSV export of the last 10,000 events (newest first; `classes` JSON in one cell; `submission_id` groups a submission's events). |
-| `GET /api/ocsf?days=30` | OCSF 1.6.0-style findings export, capped at 1,000, newest first. The `days` window measures `received_at` (collector arrival), like `/api/stats`. |
+| `GET /api/events?limit=50&action=blocked` | Newest-first event search; `limit` capped at 500; filters `action`, `type`, `flagged=1` (blocked or exception-request) combine. Returns a bare JSON array. A full page sets `x-results-capped: true` — there may be more rows than the page held (follow with `walk=1` to page through everything). |
+| `GET /api/events.csv`  | CSV export of the last 10,000 events (newest first; `classes` JSON in one cell; `submission_id` groups a submission's events). When the cap is reached the response carries `x-results-capped: true`; use `walk=1` + the cursor to export everything. |
+| `GET /api/ocsf?days=30` | OCSF 1.6.0-style findings export, capped at 1,000, newest first; `x-results-capped: true` when the cap is reached. The `days` window measures `received_at` (collector arrival), like `/api/stats`. |
 | `GET /`, `/index.html`, `/app.js`, `/style.css` | The dashboard. Anything else under `/` is 404. |
 
 ### Incremental retrieval
@@ -490,6 +499,13 @@ delivery: an agent that receives a 401 pauses with its queue kept and resumes
 when it picks up the new token — but without `SAM_TOKEN_PREVIOUS`, rotation
 pauses every not-yet-updated device until it is updated.
 
+Once every device has enrolled, consider a stricter posture: rotate
+`SAM_TOKEN` to a fresh random value that you never hand out to browsers and
+leave `SAM_TOKEN_PREVIOUS` empty. Ingest then effectively requires device
+credentials (the shared token is accepted but, being unknown to browsers,
+can no longer be used to impersonate an enrolled device id — the collector
+already refuses shared-token events and heartbeats for enrolled devices).
+
 ---
 
 ## Security
@@ -507,8 +523,13 @@ Important security properties:
 - Enrollment tokens and device credentials are stored as hashes (sha-256);
   the plaintext is shown once, and only the admin token can mint or revoke
   invitations and devices.
-- Device credentials can be revoked individually and immediately.
-- Retention limits reduce historical data exposure.
+- Device credentials can be revoked individually and immediately; revoking
+  a device also revokes the invitation that enrolled it.
+- Rejection reasons are stored as fixed field-name codes only — never
+  reporter-controlled text — and rejected events consume the same
+  rate-limit budget as accepted ones.
+- Retention limits reduce historical data exposure (events and heartbeats
+  age out together).
 - Database access remains under the host operator's control.
 
 ### Metadata-only collection
@@ -562,9 +583,15 @@ distributed ingestion platform. Current limitations include:
   data accordingly until a portal with real accounts sits in front.
 - **No native TLS termination.** Use Caddy or another reverse proxy for
   HTTPS.
-- **Webhook delivery is best-effort.** Slack and Teams notifications are
-  fire-and-forget with no independent retry queues; the next blocked batch
-  re-notifies anyway, since retry storms are worse than a missed duplicate.
+- **Webhook delivery is best-effort.** Slack notifications use a plain
+  `text` body; Teams notifications send an Adaptive Card (the Office 365
+  connectors that accepted plain `text` were retired by Microsoft in
+  favour of Workflows). Delivery is fire-and-forget with a 10s timeout and
+  no independent retry queues — failures are logged, and the next blocked
+  batch re-notifies anyway, since retry storms are worse than a missed
+  duplicate. Test your Teams Workflows webhook once at setup: Workflows
+  can reject bodies for workflow-specific reasons the collector cannot
+  see.
 - **OCSF export is pragmatic.** It uses a non-standard `attrs` extension and
   should not be treated as certified OCSF producer conformance.
 - **Backup discipline matters.** The database runs in WAL mode, so a simple

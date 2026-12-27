@@ -188,30 +188,35 @@ test('storage failures are reported separately from invalid and stay retryable',
     assert.equal(stats.ingest.storageFailures, 1, 'storage failures have their own counter');
     assert.deepEqual(
       stats.ingest.topRejectionReasons,
-      [{ reason: 'storage: database is locked', count: 1 }],
-      'the storage reason is visible among the rejection reasons'
+      [{ reason: 'storage', count: 1 }],
+      'the storage reason is visible among the rejection reasons (fixed code, not the SQLite message)'
     );
   } finally {
     await stop(server);
   }
 });
 
-test('rejection reasons are counted per event and surfaced in stats', async () => {
+test('rejection reasons are counted per event and surfaced in stats as fixed codes', async () => {
   const { server, base } = await start();
   try {
     await post(base, '/events', envelope([
       makeEvent({ eventId: randomUUID(), type: 'exfiltrate' }),
       makeEvent({ eventId: randomUUID(), type: 'exfiltrate' }),
       makeEvent({ eventId: randomUUID(), classes: { pan: 'two' } }),
+      // Attacker-chosen text must never reach the stored reason: the key
+      // is checked before the value and never echoed (2026-12-26 review §1).
+      makeEvent({ eventId: 'attacker-key', classes: { 'jane@example.com': -1 } }),
+      makeEvent({ eventId: 'attacker-key2', classes: { '<script>alert(1)</script>': 0 } }),
     ]));
     const stats = await (await get(base, `/api/stats`)).json();
     const reasons = Object.fromEntries(stats.ingest.topRejectionReasons.map((r) => [r.reason, r.count]));
-    assert.equal(reasons['type: must be one of paste|drop|upload|visit|exception-request'], 2, 'the same failure class accumulates');
-    assert.equal(Object.values(reasons).reduce((n, v) => n + v, 0), 3, 'one reason row per rejected event');
-    assert.ok(
-      Object.keys(reasons).every((k) => k.length <= 200),
-      'reason keys are bounded'
-    );
+    assert.equal(reasons['type'], 2, 'the same failure class accumulates under its fixed code');
+    assert.equal(reasons['classes'], 3, 'class rejections count under the classes code');
+    assert.equal(Object.values(reasons).reduce((n, v) => n + v, 0), 5, 'one reason row per rejected event');
+    // The persisted vocabulary is closed: field names only.
+    for (const key of Object.keys(reasons)) {
+      assert.match(key, /^[a-zA-Z][a-zA-Z0-9]*$/, `reason key "${key}" is a field name, not reporter text`);
+    }
   } finally {
     await stop(server);
   }
@@ -1425,9 +1430,9 @@ test('Retry-After is exposed cross-origin (the extension has no host permissions
     await post(base, '/events', envelope([makeEvent()]));
     const second = await post(base, '/events', envelope([makeEvent()]));
     assert.equal(second.status, 429);
-    assert.equal(second.headers.get('access-control-expose-headers'), 'retry-after');
+    assert.match(second.headers.get('access-control-expose-headers'), /retry-after/);
     const preflight = await fetch(base + '/events', { method: 'OPTIONS' });
-    assert.equal(preflight.headers.get('access-control-expose-headers'), 'retry-after');
+    assert.match(preflight.headers.get('access-control-expose-headers'), /retry-after/);
   } finally {
     await stop(server);
   }
@@ -1512,17 +1517,32 @@ test('an enrollment token is exchanged for a device credential that ingests even
 test('a revoked device is refused at enroll until an administrator allows it back', async () => {
   const { server, base } = await start({ token: SHARED, adminToken: 'adm' });
   try {
-    const invite = await mintInvite(base);
+    const invite = await mintInvite(base, { maxUses: 5 });
     const first = await (await enroll(base, invite.token)).json();
     const [device] = await (await get(base, '/api/devices')).json();
 
     assert.equal((await post(base, `/api/devices/${device.id}/revoke`, {}, ADMIN)).status, 200);
     const afterRevoke = await post(base, '/events', envelope([makeEvent({ deviceId: 'profile-1' })]), bearer(first.credential));
     assert.equal(afterRevoke.status, 401, 'a revoked credential never authenticates');
-    assert.equal((await enroll(base, invite.token)).status, 403, 'and the device cannot silently re-enroll');
+    // Revoking the device also revokes the invitation that enrolled it
+    // (2026-12-26 review §2): a copy of the invitation must not mint a
+    // credential for a NEW device id, and cannot re-open this one either.
+    assert.equal((await enroll(base, invite.token)).status, 401,
+      'the revoked device’s invitation is revoked with it');
+    assert.equal((await enroll(base, invite.token, { deviceId: 'profile-2' })).status, 401,
+      'the cascade protects new device ids too');
+    // With a still-valid invitation (one minted before the revocation),
+    // the revoked device itself is refused with 403 until an administrator
+    // allows it back.
+    const other = await mintInvite(base, { maxUses: 5 });
+    assert.equal((await enroll(base, other.token)).status, 403,
+      'a revoked device cannot silently re-enroll');
 
     assert.equal((await post(base, `/api/devices/${device.id}/allow-reenrollment`, {}, ADMIN)).status, 200);
-    const again = await enroll(base, invite.token);
+    // The original invitation died with the revocation, so the
+    // administrator mints a fresh one to re-open the device.
+    const fresh = await mintInvite(base, { maxUses: 5 });
+    const again = await enroll(base, fresh.token);
     assert.equal(again.status, 200);
     const second = await again.json();
     assert.notEqual(second.credential, first.credential);
@@ -1541,10 +1561,17 @@ test('a revoked device is refused at enroll until an administrator allows it bac
 test('re-enrolling replaces the credential in place: the old one stops working', async () => {
   const { server, base } = await start({ token: SHARED, adminToken: 'adm' });
   try {
-    const invite = await mintInvite(base);
+    const invite = await mintInvite(base, { maxUses: 5 });
     const a = await (await enroll(base, invite.token)).json();
     const [device] = await (await get(base, '/api/devices')).json();
-    const b = await (await enroll(base, invite.token)).json();
+    // Replacing a credential requires the CURRENT credential (2026-12-26
+    // review §2): the invitation plus a known deviceId must not be enough
+    // to cut the real browser off.
+    assert.equal((await enroll(base, invite.token)).status, 403,
+      'no proof, no replacement');
+    assert.equal((await enroll(base, invite.token, { credential: 'said_wrong' })).status, 403,
+      'a wrong credential is not proof');
+    const b = await (await enroll(base, invite.token, { credential: a.credential })).json();
     assert.notEqual(a.credential, b.credential);
 
     assert.equal((await post(base, '/events', envelope([makeEvent({ deviceId: 'profile-1' })]), bearer(a.credential))).status, 401);
@@ -1552,6 +1579,23 @@ test('re-enrolling replaces the credential in place: the old one stops working',
     const devices = await (await get(base, '/api/devices')).json();
     assert.equal(devices.length, 1);
     assert.equal(devices[0].id, device.id);
+  } finally {
+    await stop(server);
+  }
+});
+
+test('an enrollment invitation is single-use by default and its limit is visible in the listing', async () => {
+  const { server, base } = await start({ token: SHARED, adminToken: 'adm' });
+  try {
+    const invite = await mintInvite(base, { note: 'one-shot' });
+    assert.equal(invite.maxUses, 1, 'single-use is the default');
+    assert.equal((await enroll(base, invite.token)).status, 200);
+    assert.equal((await enroll(base, invite.token, { deviceId: 'profile-2' })).status, 401,
+      'a spent invitation enrolls nothing');
+    const list = await (await get(base, '/api/enrollment-tokens')).json();
+    assert.equal(list[0].uses, 1);
+    assert.equal(list[0].maxUses, 1);
+    assert.equal(list[0].exhausted, true, 'the listing shows the invitation is spent');
   } finally {
     await stop(server);
   }
@@ -1814,5 +1858,234 @@ test('summary windows measure received_at, not the reporter clock (NEW-18)', asy
   } finally {
     await stop(server);
     for (const suffix of ['', '-wal', '-shm']) fs.rmSync(path + suffix, { force: true });
+  }
+});
+
+// --- 2026-12-26 review fixes -------------------------------------------------
+
+test('the shared token cannot claim an enrolled device’s deviceId (review §3)', async () => {
+  const { server, base } = await start({ token: SHARED, adminToken: 'adm' });
+  try {
+    const invite = await mintInvite(base);
+    const { credential } = await (await enroll(base, invite.token)).json();
+
+    // The device's own credential reports for it — normal.
+    const own = await post(base, '/events', envelope([makeEvent({ deviceId: 'profile-1' })]), bearer(credential));
+    assert.equal((await own.json()).accepted, 1);
+
+    // The shared token is not that device: claiming its id is impersonation.
+    const spoof = await post(base, '/events', envelope([makeEvent({ deviceId: 'profile-1' })]), bearer(SHARED));
+    assert.equal(spoof.status, 200);
+    const body = await spoof.json();
+    assert.equal(body.accepted, 0);
+    assert.equal(body.invalid, 1);
+    assert.match(body.errors[0].error, /enrolled device/);
+
+    // A revoked device id is equally protected — its id is still known.
+    const [device] = await (await get(base, '/api/devices')).json();
+    await post(base, `/api/devices/${device.id}/revoke`, {}, ADMIN);
+    const revokedSpoof = await post(base, '/events', envelope([makeEvent({ deviceId: 'profile-1' })]), bearer(SHARED));
+    assert.equal((await revokedSpoof.json()).accepted, 0, 'a revoked device id cannot be claimed via the shared token either');
+
+    // The impersonation guard extends to liveness pings.
+    const ping = await post(base, '/events', { events: [], heartbeat: { deviceId: 'profile-1' } }, bearer(SHARED));
+    assert.equal(ping.status, 200);
+    const hbs = await (await get(base, '/api/heartbeats')).json();
+    assert.equal(hbs.length, 0, 'a shared-token ping for an enrolled device is ignored');
+
+    // An unenrolled device id keeps working via the shared token.
+    const fresh = await post(base, '/events', envelope([makeEvent({ deviceId: 'not-enrolled' })]), bearer(SHARED));
+    assert.equal((await fresh.json()).accepted, 1);
+  } finally {
+    await stop(server);
+  }
+});
+
+test('a credentialed batch without a deviceId is stamped with the enrolled device (review §6)', async () => {
+  const { server, base } = await start({ token: SHARED, adminToken: 'adm' });
+  try {
+    const invite = await mintInvite(base);
+    const { credential } = await (await enroll(base, invite.token)).json();
+    const ev = makeEvent();
+    delete ev.deviceId;
+    const res = await post(base, '/events', envelope([ev]), bearer(credential));
+    assert.equal((await res.json()).accepted, 1);
+    const rows = await (await get(base, '/api/events')).json();
+    assert.equal(rows[0].deviceId, 'profile-1', 'the event is that device’s, not an anonymous one');
+  } finally {
+    await stop(server);
+  }
+});
+
+test('rejected events consume rate-limit budget (review §1)', async () => {
+  const { server, base } = await start({ rateEvents: 5 });
+  try {
+    // Five invalid events spend the window exactly as five valid ones would.
+    const bad = Array.from({ length: 5 }, (_, i) => makeEvent({ eventId: `bad-${i}`, type: 'nope' }));
+    const first = await post(base, '/events', envelope(bad));
+    assert.equal(first.status, 200);
+    assert.equal((await first.json()).invalid, 5);
+
+    const next = await post(base, '/events', envelope([makeEvent()]));
+    assert.equal(next.status, 429, 'invalid events are charged, not free');
+  } finally {
+    await stop(server);
+  }
+});
+
+test('in open-ingest mode the rate bucket is shared, whatever bearer a client invents (review, Low)', async () => {
+  const { server, base } = await start({ rateEvents: 2 });
+  try {
+    const first = await post(base, '/events', envelope([makeEvent(), makeEvent()]), bearer('invented-1'));
+    assert.equal((await first.json()).accepted, 2);
+    const second = await post(base, '/events', envelope([makeEvent()]), bearer('invented-2'));
+    assert.equal(second.status, 429, 'a new bearer value must not mint a new budget');
+    const bare = await post(base, '/events', envelope([makeEvent()]));
+    assert.equal(bare.status, 429, 'the bare (no-auth) bucket is the same one');
+  } finally {
+    await stop(server);
+  }
+});
+
+test('an object ts and a null enrollment body answer validation errors, not 500 (review, Low)', async () => {
+  const { server, base } = await start({ token: SHARED, adminToken: 'adm' });
+  try {
+    // {"toString": 1} throws inside new Date() without the type guard.
+    const weird = await post(base, '/events', envelope([makeEvent({ ts: { toString: 1, valueOf: 1 } })]), bearer(SHARED));
+    assert.equal(weird.status, 200);
+    const body = await weird.json();
+    assert.equal(body.invalid, 1, 'the event is rejected, not a server error');
+    assert.match(body.errors[0].error, /ts:/);
+
+    const invite = await mintInvite(base);
+    const nullBody = await post(base, '/enroll', 'null', bearer(invite.token));
+    assert.equal(nullBody.status, 400, 'a null enrollment body is a 400');
+  } finally {
+    await stop(server);
+  }
+});
+
+test('reviewDue must be a real calendar date (review, Low)', async () => {
+  const { server, base } = await start();
+  try {
+    // Date.parse('2026-02-31') is lenient (March 3rd) — the old check passed it.
+    const res = await post(base, '/api/decisions', decision({ reviewDue: '2026-02-31' }), ADMIN);
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /real calendar date/);
+    assert.equal((await post(base, '/api/decisions', decision({ reviewDue: '2026-02-28' }), ADMIN)).status, 200);
+  } finally {
+    await stop(server);
+  }
+});
+
+test('/enroll applies the event contract’s 128-char deviceId cap (review, Low)', async () => {
+  const { server, base } = await start({ token: SHARED, adminToken: 'adm' });
+  try {
+    const invite = await mintInvite(base);
+    const long = await enroll(base, invite.token, { deviceId: 'd'.repeat(129) });
+    assert.equal(long.status, 400, 'a deviceId that every event would reject cannot enroll');
+    assert.equal((await (await get(base, '/api/enrollment-tokens')).json())[0].uses, 0, 'the failed attempt spends nothing');
+    const ok = await enroll(base, invite.token, { deviceId: 'd'.repeat(128) });
+    assert.equal(ok.status, 200, 'the cap is inclusive');
+  } finally {
+    await stop(server);
+  }
+});
+
+test('capped exports advertise x-results-capped (review, Low)', async () => {
+  const { server, base } = await start();
+  try {
+    await post(base, '/events', envelope(
+      Array.from({ length: 3 }, (_, i) => makeEvent({ eventId: `cap-${i}` }))
+    ));
+    const events = await get(base, '/api/events?limit=2');
+    assert.equal(events.headers.get('x-results-capped'), 'true', 'a full page may not be everything');
+    const uncapped = await get(base, '/api/events?limit=5');
+    assert.equal(uncapped.headers.get('x-results-capped'), null, 'a short page is the whole store');
+  } finally {
+    await stop(server);
+  }
+});
+
+test('decision updates save the subject and every revision lands in history (review §4, §5)', async () => {
+  const { server, base } = await start();
+  try {
+    const created = await post(base, '/api/decisions', decision(), ADMIN);
+    const row = await created.json();
+
+    // The API used to answer with the new subject while the store kept the
+    // old one (replaceDecision never touched the subject columns).
+    const updated = await post(base, `/api/decisions/${row.id}`, {
+      subject: { kind: 'site', key: 'chatgpt.com' },
+      status: 'not_approved',
+    }, ADMIN);
+    assert.equal(updated.status, 200);
+    assert.equal((await updated.json()).subject.key, 'chatgpt.com');
+    const stored = await (await get(base, `/api/decisions/${row.id}`)).json();
+    assert.deepEqual(stored.subject, { kind: 'site', key: 'chatgpt.com' }, 'the subject change is saved');
+
+    await post(base, `/api/decisions/${row.id}`, { status: 'reviewing' }, ADMIN);
+
+    const history = await (await get(base, `/api/decisions/${row.id}/history`)).json();
+    assert.equal(history.length, 3, 'creation + both revisions are on the trail');
+    assert.deepEqual(history[0].subject, { kind: 'class', key: 'pan' });
+    assert.equal(history[1].status, 'not_approved', 'the middle revision is preserved');
+    assert.equal(history[2].status, 'reviewing');
+    assert.equal(await (await get(base, `/api/decisions/unknown/history`)).status, 404);
+  } finally {
+    await stop(server);
+  }
+});
+
+test('heartbeats age out of the store with the same retention window (review §1)', async () => {
+  const path = `${process.env.TMPDIR || '/tmp'}/sr-hb-${randomUUID()}.db`;
+  const { server, base } = await start({ dbPath: path, maxDays: 1 });
+  try {
+    await post(base, '/events', { events: [], heartbeat: { deviceId: 'gone' } });
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(path);
+    db.prepare('UPDATE heartbeats SET last_seen_at = ?')
+      .run(new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString());
+    db.close();
+    server.sweepRetentionNow();
+    assert.equal((await (await get(base, '/api/heartbeats')).json()).length, 0,
+      'a heartbeat not seen within the window is pruned');
+  } finally {
+    await stop(server);
+    for (const suffix of ['', '-wal', '-shm']) fs.rmSync(path + suffix, { force: true });
+  }
+});
+
+test('webhook failures are logged and Teams receives an Adaptive Card (review §8, §9)', async () => {
+  const calls = [];
+  const logs = [];
+  const { server, base } = await start({
+    fetchImpl: async (url, opts) => {
+      calls.push({ url, opts });
+      return { ok: false, status: 500 };
+    },
+    log: (...parts) => logs.push(parts.join(' ')),
+    slackUrl: 'http://slack.example/hook',
+    teamsUrl: 'http://teams.example/hook',
+  });
+  try {
+    await post(base, '/events', envelope([makeEvent({ action: 'blocked' })]));
+    // Fire-and-forget: give the promises a tick.
+    await new Promise((r) => setImmediate(r));
+    assert.equal(calls.length, 2);
+    const teams = calls.find((c) => new URL(c.url).host === 'teams.example');
+    const card = JSON.parse(teams.opts.body);
+    assert.equal(card.type, 'message');
+    assert.match(card.attachments[0].contentType, /adaptive/i, 'Teams gets an Adaptive Card (Workflows, not O365 connectors)');
+    assert.match(card.attachments[0].content.body[0].text, /1 blocked event/);
+    const slack = calls.find((c) => new URL(c.url).host === 'slack.example');
+    assert.match(JSON.parse(slack.opts.body).text, /1 blocked event/, 'Slack keeps the plain text body');
+    assert.ok(
+      logs.some((l) => /webhook alert failed: teams → HTTP 500/.test(l)) &&
+      logs.some((l) => /webhook alert failed: slack → HTTP 500/.test(l)),
+      `failures must be logged, got: ${JSON.stringify(logs)}`
+    );
+  } finally {
+    await stop(server);
   }
 });

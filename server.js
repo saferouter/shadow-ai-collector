@@ -64,7 +64,7 @@ const CORS_HEADERS = {
   // browser only exposes whitelisted headers cross-origin: without this,
   // Retry-After on a 429 is invisible to the reporter and the
   // server-requested wait is lost.
-  'access-control-expose-headers': 'retry-after',
+  'access-control-expose-headers': 'retry-after, x-next-cursor, x-results-capped',
   'access-control-max-age': '86400',
 };
 
@@ -236,16 +236,16 @@ export function createServer(opts = {}) {
     return g.length === e.length && timingSafeEqual(g, e);
   }
 
-  // Ingest accepts the current token and, while set, the previous one, so
-  // token rotation does not silently drop events from devices that have not
-  // picked up the new token yet. A device credential (docs/ENROLLMENT.md)
-  // works in the same place: it authenticates exactly one browser profile.
-  function authorized(req) {
-    if (!token) return true;
+  // How the request authenticated: 'device' (a device credential —
+  // authenticates one browser profile), 'shared' (the fleet token), or
+  // null. Open ingest counts as shared: nothing individually identifies
+  // the reporter.
+  function authKind(req) {
+    if (!token) return 'shared';
     const given = bearerOf(req);
-    if (!given) return false;
-    if (matches(given, token) || (!!previousToken && matches(given, previousToken))) return true;
-    return Boolean(deviceFor(req));
+    if (!given) return null;
+    if (matches(given, token) || (!!previousToken && matches(given, previousToken))) return 'shared';
+    return deviceFor(req) ? 'device' : null;
   }
 
   // Only a hash of a token or credential is ever stored or compared. The
@@ -274,14 +274,15 @@ export function createServer(opts = {}) {
 
   // --- routes --------------------------------------------------------------
   async function handleIngest(req, res) {
-    if (!authorized(req)) {
+    const kind = authKind(req);
+    if (!kind) {
       store.bumpCounter('rejected_batches');
       return sendJson(res, 401, { error: 'unauthorized' });
     }
     // A batch authenticated by a device credential belongs to that device:
     // its last_seen stays useful without a write per batch, and an event
     // claiming another deviceId is spoofing, not data.
-    const device = token ? deviceFor(req) : null;
+    const device = kind === 'device' ? deviceFor(req) : null;
     if (device) store.touchDevice(device.id, null);
 
     let raw;
@@ -333,17 +334,24 @@ export function createServer(opts = {}) {
     const heartbeat =
       parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.heartbeat : null;
     // A device credential can only heartbeat its own device. Shared-token
-    // reporters are not individually authenticated, so they retain the
-    // original behaviour.
+    // reporters are not individually authenticated, so they cannot claim a
+    // device id that is enrolled — a spoofed liveness ping is exactly the
+    // impersonation path (2026-12-26 review §3) — and their ping for an
+    // unknown device id is recorded as before.
+    let heartbeatOk = null;
     if (heartbeat && typeof heartbeat === 'object' &&
         typeof heartbeat.deviceId === 'string' &&
-        heartbeat.deviceId.length >= 1 && heartbeat.deviceId.length <= 128 &&
-        (!device || heartbeat.deviceId === device.device_id)) {
-      const at = now.toISOString();
-      const hbVersion =
-        typeof heartbeat.agentVersion === 'string' ? heartbeat.agentVersion.slice(0, 64) : null;
-      store.recordHeartbeat({ deviceId: heartbeat.deviceId, agentVersion: hbVersion, at });
-      if (device) store.touchDevice(device.id, hbVersion, at);
+        heartbeat.deviceId.length >= 1 && heartbeat.deviceId.length <= 128) {
+      const claimed = !device || heartbeat.deviceId === device.device_id;
+      const notEnrolled = !store.deviceByDeviceId(heartbeat.deviceId);
+      if (claimed && (device || notEnrolled)) {
+        heartbeatOk = {
+          deviceId: heartbeat.deviceId,
+          agentVersion:
+            typeof heartbeat.agentVersion === 'string' ? heartbeat.agentVersion.slice(0, 64) : null,
+          at: now.toISOString(),
+        };
+      }
     }
     const valid = [];
     const errors = []; // { eventId, error, kind }, capped in the response
@@ -353,9 +361,12 @@ export function createServer(opts = {}) {
       if (!v.ok) {
         invalid += 1;
         // Per-event reason, persisted so the dashboard can show contract
-        // drift as it happens (the validator's messages are a fixed
-        // vocabulary — the first error identifies the failure class).
-        store.bumpReason(v.errors[0]);
+        // drift as it happens. The stored key is a FIXED reason code —
+        // the validated field name, never reporter-controlled text
+        // (2026-12-26 review §1: a hostile batch must not be able to write
+        // attacker-chosen strings into rejection_reasons). The full
+        // message still rides the per-batch response to the reporter.
+        store.bumpReason(reasonCode(v.errors[0]));
         if (errors.length < MAX_ERRORS_REPORTED) {
           errors.push({ eventId: candidate?.eventId ?? null, error: v.errors.join('; '), kind: 'schema' });
         }
@@ -364,7 +375,7 @@ export function createServer(opts = {}) {
       // A credential authenticates one device; it cannot report for another.
       if (device && v.event.deviceId !== undefined && v.event.deviceId !== device.device_id) {
         invalid += 1;
-        store.bumpReason('deviceId does not match the enrolled device');
+        store.bumpReason(reasonCode('deviceId does not match the enrolled device'));
         if (errors.length < MAX_ERRORS_REPORTED) {
           errors.push({
             eventId: v.event.eventId,
@@ -374,20 +385,49 @@ export function createServer(opts = {}) {
         }
         continue;
       }
+      // The shared token is the fleet token: it does not authenticate a
+      // device, so an event claiming a device id that is enrolled is
+      // impersonation, not data (2026-12-26 review §3) — the enrolled
+      // browser reports under its own credential. Revoked devices are
+      // equally protected: their id stays known to the store.
+      if (!device && v.event.deviceId !== undefined && store.deviceByDeviceId(v.event.deviceId)) {
+        invalid += 1;
+        store.bumpReason(reasonCode('deviceId belongs to an enrolled device; events for it must use its device credential'));
+        if (errors.length < MAX_ERRORS_REPORTED) {
+          errors.push({
+            eventId: v.event.eventId,
+            error: 'deviceId belongs to an enrolled device; events for it must use its device credential',
+            kind: 'schema',
+          });
+        }
+        continue;
+      }
+      // A credentialed batch with no deviceId on the event is still that
+      // device's event (2026-12-26 review §6): stamp it, rather than
+      // storing fleet events with no device.
+      if (device && v.event.deviceId === undefined) v.event.deviceId = device.device_id;
       valid.push(v.event);
     }
 
-    // Rate limit AFTER per-event validation and BEFORE storage (the Rust
-    // collector's order, mirrored): only events that would actually be
-    // written consume budget, and a rejected batch consumes nothing — a
-    // too-big batch must not poison the window for the next legitimate
-    // flush. The key is the presented token's digest, so a device still on
-    // the previous token has its own bucket; open ingest shares one.
-    const rateKeyUsed = rateKey(bearerOf(req) || '');
-    if (!rateLimiter.allow(rateKeyUsed, valid.length)) {
+    // Rate limit AFTER per-event validation and BEFORE storage. Every
+    // event in the batch is charged — valid or invalid — and a recorded
+    // heartbeat counts as one event: free rejection writes would let a
+    // hostile reporter grow rejection_reasons (and heartbeat rows) without
+    // bound (2026-12-26 review §1). The key is the presented token's
+    // digest, so a device still on the previous token has its own bucket;
+    // open ingest shares one bucket, whatever bearer value a client
+    // invents (a per-value bucket would hand out fresh budgets).
+    const rateKeyUsed = token ? rateKey(bearerOf(req) || '') : 'open';
+    if (!rateLimiter.allow(rateKeyUsed, events.length + (heartbeatOk ? 1 : 0))) {
       store.bumpCounter('rate_limited_batches');
       res.setHeader('retry-after', String(rateLimiter.retryAfter(rateKeyUsed)));
       return sendJson(res, 429, { error: `rate limited: max ${rateEvents} events per key per minute` });
+    }
+
+    // Past the limiter: record the ping (it paid one event of budget).
+    if (heartbeatOk) {
+      store.recordHeartbeat({ deviceId: heartbeatOk.deviceId, agentVersion: heartbeatOk.agentVersion, at: heartbeatOk.at });
+      if (device) store.touchDevice(device.id, heartbeatOk.agentVersion, heartbeatOk.at);
     }
 
     const stored = store.insertEvents(valid);
@@ -402,16 +442,30 @@ export function createServer(opts = {}) {
     if (storageFailed > 0) {
       store.bumpCounter('storage_failures', storageFailed);
       for (const e of stored.errors) {
-        store.bumpReason(e.error);
+        // The SQLite message is Node-controlled text, but the stored code is
+        // still the fixed field name; the full message rides the response.
+        store.bumpReason(reasonCode(e.error));
         if (errors.length < MAX_ERRORS_REPORTED) errors.push({ ...e, kind: 'storage' });
       }
     }
     if (invalid > 0) store.bumpCounter('invalid_events', invalid);
 
     // Notify before responding so the 200 means "accepted and handed off";
-    // notifyWebhooks never throws and the caller does not await it.
+    // notifyWebhooks never throws and the caller does not await it. The
+    // results are logged (2026-12-26 review §8): a broken Slack or Teams
+    // webhook used to fail silently forever.
     if (stored.acceptedEvents.length > 0) {
-      notifyWebhooks({ events: stored.acceptedEvents, fetchImpl, slackUrl, teamsUrl });
+      notifyWebhooks({ events: stored.acceptedEvents, fetchImpl, slackUrl, teamsUrl })
+        .then((results) => {
+          for (const r of results) {
+            if (!r.ok) {
+              log(`webhook alert failed: ${r.target}` +
+                (r.status !== undefined ? ` → HTTP ${r.status}` : '') +
+                (r.error ? ` (${r.error})` : ''));
+            }
+          }
+        })
+        .catch((err) => log('webhook alert failed:', err?.message || err));
     }
 
     return sendJson(res, 200, {
@@ -425,6 +479,16 @@ export function createServer(opts = {}) {
 
   function rejectedSchema(obj) {
     return obj.schemaVersion !== undefined && obj.schemaVersion !== 1;
+  }
+
+  // The fixed reason code for a rejection: the field the message is about
+  // ('classes.email: too long…' → 'classes'), never reporter-controlled
+  // text. rejection_reasons is a persisted table, so its keys must come
+  // from a closed vocabulary (2026-12-26 review §1); the full message still
+  // goes back to the reporter in the per-batch errors.
+  function reasonCode(message) {
+    const field = String(message).split(':', 1)[0].split('.', 1)[0].trim();
+    return field || 'unknown';
   }
 
   async function readJsonBody(req, maxBytes) {
@@ -451,6 +515,12 @@ export function createServer(opts = {}) {
         (invite.expires_at && Date.parse(invite.expires_at) <= Date.now())) {
       return sendJson(res, 401, { error: 'unauthorized' });
     }
+    // Use limits (2026-12-26 review §2): an invitation that has spent its
+    // uses is dead. max_uses 0 = unlimited (legacy invitations created
+    // before limits existed).
+    if (invite.max_uses > 0 && invite.uses >= invite.max_uses) {
+      return sendJson(res, 401, { error: 'enrollment token has no uses left' });
+    }
     let body;
     try {
       body = await readJsonBody(req, MAX_ENROLL_BYTES);
@@ -458,18 +528,41 @@ export function createServer(opts = {}) {
       if (err.statusCode === 413) return sendJson(res, 413, { error: 'enrollment body exceeds 16 KB' });
       return sendJson(res, 400, { error: 'invalid JSON' });
     }
+    if (!isPlainObject(body)) return sendJson(res, 400, { error: 'expected a JSON object' });
     if (rejectedSchema(body)) return sendJson(res, 400, { error: 'unsupported schemaVersion' });
     const platform = typeof body?.platform === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(body.platform)
       ? body.platform
       : null;
+    // Same 128-char cap the event contract applies to deviceId (2026-12-26
+    // review, Low): a longer id would enroll and then have every one of
+    // its events rejected.
     const deviceId = typeof body?.deviceId === 'string' &&
-      body.deviceId.length >= 1 && body.deviceId.length <= 200
+      body.deviceId.length >= 1 && body.deviceId.length <= 128
       ? body.deviceId
       : null;
     if (!platform || !deviceId) {
-      return sendJson(res, 400, { error: 'platform and deviceId are required' });
+      return sendJson(res, 400, { error: 'platform and deviceId are required (deviceId at most 128 chars)' });
     }
     const agentVersion = typeof body.agentVersion === 'string' ? body.agentVersion.slice(0, 100) : null;
+    // Replacing a credential needs proof of who is replacing it
+    // (2026-12-26 review §2): anyone holding the invitation and another
+    // device's deviceId could otherwise take that device over and cut its
+    // real browser off. Three ways past:
+    //   - the body carries the device's CURRENT credential (a lost-credential
+    //     re-enroll cannot, and needs the administrator path instead),
+    //   - the device is revoked and an administrator allowed re-enrollment
+    //     (the flag is consumed by the next successful enroll), or
+    //   - the device does not exist yet (first enrollment).
+    const existing = store.deviceByDeviceId(deviceId);
+    const needsProof = existing && !existing.revoked_at && !existing.reenroll_allowed;
+    if (needsProof) {
+      const presented = typeof body.credential === 'string' ? body.credential : '';
+      if (!presented || hashSecret(presented) !== existing.credential_hash) {
+        return sendJson(res, 403, {
+          error: 'this device is already enrolled; re-enrollment requires its current credential or an administrator',
+        });
+      }
+    }
     // The plaintext credential exists only in this response; the store keeps
     // its hash.
     const credential = `said_${randomBytes(32).toString('base64url')}`;
@@ -486,6 +579,7 @@ export function createServer(opts = {}) {
       // administrator can allow it back.
       return sendJson(res, 403, { error: 'device revoked; an administrator must allow re-enrollment' });
     }
+    store.recordEnrollmentUse(invite.id);
     log(`device ${result.reenrolled ? 're-enrolled' : 'enrolled'}: ${result.device.id} (${platform})`);
     return sendJson(res, 200, { schemaVersion: 1, credential });
   }
@@ -522,9 +616,16 @@ export function createServer(opts = {}) {
     }
     const reviewDue = pick('reviewDue', existing?.reviewDue ?? null);
     if (reviewDue !== null && reviewDue !== '') {
-      if (typeof reviewDue !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(reviewDue) ||
-          Number.isNaN(Date.parse(reviewDue))) {
+      if (typeof reviewDue !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(reviewDue)) {
         return { error: 'reviewDue must be YYYY-MM-DD' };
+      }
+      // A real calendar date, not merely a parseable one: '2026-02-31'
+      // parses (leniently) to March 3rd, which would silently move the
+      // review deadline (2026-12-26 review, Low).
+      const [y, m, d] = reviewDue.split('-').map(Number);
+      const asUtc = new Date(Date.UTC(y, m - 1, d));
+      if (asUtc.getUTCFullYear() !== y || asUtc.getUTCMonth() !== m - 1 || asUtc.getUTCDate() !== d) {
+        return { error: 'reviewDue must be a real calendar date (YYYY-MM-DD)' };
       }
     }
     if (status === 'approved' && !reviewDue) {
@@ -565,6 +666,14 @@ export function createServer(opts = {}) {
     };
   }
 
+  // A decision record uses subjectKind/subjectKey; the API shape (and a
+  // GET) uses a `subject` object — write responses answer in the same
+  // shape so a client never sees one shape from reads and another from
+  // writes.
+  function withSubject(record) {
+    return { ...record, subject: { kind: record.subjectKind, key: record.subjectKey } };
+  }
+
   // Reads the body of an admin write. Returns { body } on success (a JSON
   // `null` body is still a successful read) or null after answering an error.
   async function readAdminBody(req, res) {
@@ -593,13 +702,18 @@ export function createServer(opts = {}) {
       const body = read.body;
       const note = typeof body?.note === 'string' ? body.note.slice(0, 200) : '';
       const ttlDays = clampInt(body?.ttlDays, 180, 1, 3650);
+      // Use-limited invitations (2026-12-26 review §2): single-use by
+      // default, because an invitation rides browser policy and may sit
+      // on more machines than the operator handed it to. maxUses 0 is
+      // not accepted here — new invitations always carry a limit.
+      const maxUses = clampInt(body?.maxUses, 1, 1, 1000);
       const token = `saie_${randomBytes(32).toString('base64url')}`;
       const id = randomUUID();
       const now = new Date().toISOString();
       const expiresAt = new Date(Date.now() + ttlDays * DAY).toISOString();
-      store.insertEnrollmentToken({ id, tokenHash: hashSecret(token), note, createdAt: now, expiresAt });
+      store.insertEnrollmentToken({ id, tokenHash: hashSecret(token), note, createdAt: now, expiresAt, maxUses });
       // The plaintext token is shown once; only its hash is stored.
-      return sendJson(res, 200, { id, token, note, createdAt: now, expiresAt });
+      return sendJson(res, 200, { id, token, note, createdAt: now, expiresAt, maxUses });
     }
     const inviteOp = /^\/api\/enrollment-tokens\/([^/]+)\/revoke$/.exec(p);
     if (inviteOp) {
@@ -640,7 +754,7 @@ export function createServer(opts = {}) {
       const parsed = decisionFrom(read.body, null);
       if (parsed.error) return sendJson(res, 400, { error: parsed.error });
       store.insertDecision(parsed.record);
-      return sendJson(res, 200, effectiveDecision(parsed.record));
+      return sendJson(res, 200, effectiveDecision(withSubject(parsed.record)));
     }
     const decisionOp = /^\/api\/decisions\/([^/]+)$/.exec(p);
     if (decisionOp) {
@@ -654,7 +768,16 @@ export function createServer(opts = {}) {
       const parsed = decisionFrom(read.body, existing);
       if (parsed.error) return sendJson(res, 400, { error: parsed.error });
       store.replaceDecision(parsed.record);
-      return sendJson(res, 200, effectiveDecision(parsed.record));
+      return sendJson(res, 200, effectiveDecision(withSubject(parsed.record)));
+    }
+    const decisionHistoryOp = /^\/api\/decisions\/([^/]+)\/history$/.exec(p);
+    if (decisionHistoryOp) {
+      if (method !== 'GET') return sendJson(res, 405, { error: 'GET only' });
+      const id = decodeURIComponent(decisionHistoryOp[1]);
+      if (!store.decisionById(id)) return sendJson(res, 404, { error: 'not found' });
+      // Every revision of the decision, oldest first: the audit trail of
+      // who decided what before the current record (2026-12-26 review §5).
+      return sendJson(res, 200, store.decisionHistory(id));
     }
 
     if (method !== 'GET') return sendJson(res, 405, { error: 'GET only' });
@@ -707,6 +830,10 @@ export function createServer(opts = {}) {
       if (arrival && rows.length === limit) {
         const last = rows[rows.length - 1];
         headers['x-next-cursor'] = encodeCursor(last.receivedAt, last.eventId);
+      } else if (rows.length === limit) {
+        // The default view is capped at `limit`; say so, instead of leaving
+        // the client to assume the store ran dry (2026-12-26 review, Low).
+        headers['x-results-capped'] = 'true';
       }
       return sendJson(res, 200, rows, headers);
     }
@@ -715,6 +842,8 @@ export function createServer(opts = {}) {
       const extra = {};
       if (arrival && rows.length === CSV_CAP) { // walk-only cursor (see /api/events)
         extra['x-next-cursor'] = encodeCursor(rows[rows.length - 1].received_at, rows[rows.length - 1].event_id);
+      } else if (rows.length === CSV_CAP) {
+        extra['x-results-capped'] = 'true';
       }
       return sendCsv(res, rows, extra);
     }
@@ -728,9 +857,12 @@ export function createServer(opts = {}) {
       // the feed disagrees with what the store actually keeps.
       const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
       const recent = store.listEvents({ limit: OCSF_CAP, receivedAfter, cursor: page, arrival });
-      const extra = arrival && recent.length === OCSF_CAP // walk-only cursor (see /api/events)
-        ? { 'x-next-cursor': encodeCursor(recent[recent.length - 1].receivedAt, recent[recent.length - 1].eventId) }
-        : {};
+      const extra = {};
+      if (arrival && recent.length === OCSF_CAP) { // walk-only cursor (see /api/events)
+        extra['x-next-cursor'] = encodeCursor(recent[recent.length - 1].receivedAt, recent[recent.length - 1].eventId);
+      } else if (recent.length === OCSF_CAP) {
+        extra['x-results-capped'] = 'true';
+      }
       return sendJson(res, 200, recent.filter((e) => e.receivedAt >= since).map(toOcsf), extra);
     }
     return sendJson(res, 404, { error: 'not found' });
@@ -907,6 +1039,10 @@ function opt(given, envValue, fallback) {
   if (given !== undefined) return given;
   if (envValue !== undefined && envValue !== '') return envValue;
   return fallback;
+}
+
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
 function intOr(v, fallback) {

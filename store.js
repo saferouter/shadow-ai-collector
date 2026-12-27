@@ -39,6 +39,10 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS idx_events_site ON events(site);
 CREATE INDEX IF NOT EXISTS idx_events_action ON events(action);
+-- The dashboard, the OCSF days window and the retention sweep all bound
+-- queries on received_at; the event id in the key makes the cursor's
+-- keyset walk an index scan instead of a sort (2026-12-26 review §7).
+CREATE INDEX IF NOT EXISTS idx_events_received ON events(received_at, event_id);
 
 -- v1 stores predate the per-class strong split (1c-2): add the column
 -- without touching existing rows, which keep NULL and aggregate under the
@@ -55,10 +59,12 @@ CREATE TABLE IF NOT EXISTS counters (
 -- Why events were rejected, so contract drift is visible as it happens
 -- (2026-12-20 review §1-ter follow-up 2: a bare count cannot tell an
 -- operator that a deployed extension started sending malformed events).
--- Keys come from the validator's fixed message vocabulary, so the table
--- stays small; storage failures use their SQLite message. Counted per
--- event (first error for schema rejections), matching the invalid
--- counter's unit.
+-- Keys are FIXED reason codes (the validated field name, e.g. classes),
+-- never reporter-controlled text — a hostile batch must not be
+-- able to write attacker-chosen strings into the database (2026-12-26
+-- review §1). Storage failures use their SQLite message, which Node
+-- controls. Counted per event (first error for schema rejections),
+-- matching the invalid counter's unit.
 CREATE TABLE IF NOT EXISTS rejection_reasons (
   reason TEXT PRIMARY KEY,
   value  INTEGER NOT NULL
@@ -73,7 +79,9 @@ CREATE TABLE IF NOT EXISTS enrollment_tokens (
   note        TEXT,
   created_at  TEXT NOT NULL,
   expires_at  TEXT,                     -- NULL = no expiry
-  revoked_at  TEXT
+  revoked_at  TEXT,
+  uses        INTEGER NOT NULL DEFAULT 0,  -- successful enrollments so far
+  max_uses    INTEGER NOT NULL DEFAULT 1   -- 1 = single-use invitation
 );
 CREATE TABLE IF NOT EXISTS devices (
   id                  TEXT PRIMARY KEY,
@@ -107,6 +115,27 @@ CREATE TABLE IF NOT EXISTS decisions (
   updated_at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_subject ON decisions(subject_kind, subject_key);
+
+-- Every revision of a decision, appended at write time (2026-12-26 review
+-- §5): the live table is overwritten by an update, so who approved what
+-- before would otherwise be lost. The governance record is append-only —
+-- never updated, never pruned by the event retention sweep.
+CREATE TABLE IF NOT EXISTS decisions_history (
+  seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+  decision_id  TEXT NOT NULL,
+  subject_kind TEXT NOT NULL,
+  subject_key  TEXT NOT NULL,
+  status       TEXT NOT NULL,
+  owner        TEXT,
+  review_due   TEXT,
+  reason       TEXT,
+  policy_ref   TEXT,
+  decided_by   TEXT,
+  decided_at   TEXT NOT NULL,
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_decisions_history ON decisions_history(decision_id, seq);
 
 -- The optional zero-event liveness batch (docs/EVENT-SCHEMA.md in the agent
 -- repo): one row per self-reported device id, so a collector can tell a
@@ -148,8 +177,8 @@ export function openStore(path) {
   db.exec('PRAGMA synchronous = FULL');
   db.exec('PRAGMA busy_timeout = 5000');
   db.exec(SCHEMA);
-  // Migration for stores created before strong_classes existed (CREATE
-  // TABLE IF NOT EXISTS will not add the column to an existing table).
+  // Migrations for stores created before the columns existed (CREATE TABLE
+  // IF NOT EXISTS will not alter an existing table).
   const columns = db.prepare('PRAGMA table_info(events)').all().map((c) => c.name);
   if (!columns.includes('strong_classes')) {
     db.exec('ALTER TABLE events ADD COLUMN strong_classes TEXT');
@@ -157,6 +186,20 @@ export function openStore(path) {
   // Same for submission_id (the submission correlation field).
   if (!columns.includes('submission_id')) {
     db.exec('ALTER TABLE events ADD COLUMN submission_id TEXT');
+  }
+  const tokenColumns = db.prepare('PRAGMA table_info(enrollment_tokens)').all().map((c) => c.name);
+  if (!tokenColumns.includes('uses')) {
+    // Existing invitations predate use limits: they have already been
+    // handed out through browser policy, so they stay multi-use-capable
+    // (uses starts at 0 with no recorded history) rather than suddenly
+    // dead. New invitations default to single-use.
+    db.exec('ALTER TABLE enrollment_tokens ADD COLUMN uses INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!tokenColumns.includes('max_uses')) {
+    // 0 means "unlimited" for legacy invitations — they were handed out
+    // before use limits existed, so they keep working as before. New
+    // invitations are created with an explicit limit (default 1).
+    db.exec('ALTER TABLE enrollment_tokens ADD COLUMN max_uses INTEGER NOT NULL DEFAULT 0');
   }
   // Submission correlation: every event of one file submission shares
   // (device_id, submission_id), and pastes/visits carry no submission at
@@ -427,6 +470,10 @@ export function openStore(path) {
    */
   function sweepRetention(maxDays) {
     const cutoff = new Date(Date.now() - maxDays * DAY).toISOString();
+    // Heartbeats age out on the same clock (2026-12-26 review §1): without
+    // this, one row per self-reported device id — including ids no real
+    // device owns — would accumulate forever.
+    db.prepare('DELETE FROM heartbeats WHERE last_seen_at < ?').run(cutoff);
     return db.prepare('DELETE FROM events WHERE received_at < ?').run(cutoff).changes;
   }
 
@@ -460,18 +507,20 @@ export function openStore(path) {
 
   // --- enrollment -----------------------------------------------------------
 
-  function insertEnrollmentToken({ id, tokenHash, note, createdAt, expiresAt }) {
+  function insertEnrollmentToken({ id, tokenHash, note, createdAt, expiresAt, maxUses }) {
     db.prepare(
-      `INSERT INTO enrollment_tokens (id, token_hash, note, created_at, expires_at)
-       VALUES (?, ?, ?, ?, ?)`
-    ).run(id, tokenHash, note ?? null, createdAt, expiresAt ?? null);
+      `INSERT INTO enrollment_tokens (id, token_hash, note, created_at, expires_at, uses, max_uses)
+       VALUES (?, ?, ?, ?, ?, 0, ?)`
+    ).run(id, tokenHash, note ?? null, createdAt, expiresAt ?? null,
+      Number.isInteger(maxUses) && maxUses > 0 ? maxUses : 1);
   }
 
   // Listing never returns token material, only what an operator needs to
   // recognise and revoke an invitation.
   function listEnrollmentTokens() {
     return db
-      .prepare('SELECT id, note, created_at, expires_at, revoked_at FROM enrollment_tokens ORDER BY created_at DESC')
+      .prepare(`SELECT id, note, created_at, expires_at, revoked_at, uses, max_uses
+                FROM enrollment_tokens ORDER BY created_at DESC`)
       .all()
       .map((r) => ({
         id: r.id,
@@ -479,6 +528,10 @@ export function openStore(path) {
         createdAt: r.created_at,
         expiresAt: r.expires_at,
         revokedAt: r.revoked_at,
+        uses: r.uses,
+        // 0 = unlimited (legacy invitations).
+        maxUses: r.max_uses,
+        exhausted: r.max_uses > 0 && r.uses >= r.max_uses,
       }));
   }
 
@@ -490,6 +543,15 @@ export function openStore(path) {
 
   function enrollmentTokenByHash(hash) {
     return db.prepare('SELECT * FROM enrollment_tokens WHERE token_hash = ?').get(hash) || null;
+  }
+
+  // One successful enrollment consumes one use; the invitation dies at its
+  // limit (2026-12-26 review §2: a reused invitation lets a revoked user
+  // mint a fresh credential, or re-enroll someone else's device).
+  function recordEnrollmentUse(id) {
+    return db
+      .prepare('UPDATE enrollment_tokens SET uses = uses + 1 WHERE id = ?')
+      .run(id).changes;
   }
 
   /**
@@ -529,6 +591,10 @@ export function openStore(path) {
     return db.prepare('SELECT * FROM devices WHERE credential_hash = ?').get(hash) || null;
   }
 
+  function deviceByDeviceId(deviceId) {
+    return db.prepare('SELECT * FROM devices WHERE device_id = ?').get(deviceId) || null;
+  }
+
   // last_seen is written at most once a minute per device: it is a fleet
   // signal, not a per-batch ledger, and every batch otherwise costs a write.
   function touchDevice(id, agentVersion, now = new Date().toISOString()) {
@@ -547,9 +613,22 @@ export function openStore(path) {
   }
 
   function revokeDevice(id, now = new Date().toISOString()) {
-    return db
+    const device = db.prepare('SELECT * FROM devices WHERE id = ?').get(id);
+    if (!device) return 0;
+    const n = db
       .prepare('UPDATE devices SET revoked_at = ?, reenroll_allowed = 0 WHERE id = ? AND revoked_at IS NULL')
       .run(now, id).changes;
+    if (n === 0) return 0;
+    // Revoking a device also revokes the invitation that enrolled it
+    // (2026-12-26 review §2): otherwise a copy of the invitation (it rides
+    // browser policy, so it may sit on other machines) re-enrolls the
+    // revoked device or mints a credential for a new device id.
+    if (device.enrollment_token_id) {
+      db.prepare(
+        'UPDATE enrollment_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL'
+      ).run(now, device.enrollment_token_id);
+    }
+    return n;
   }
 
   function allowReenroll(id) {
@@ -567,6 +646,39 @@ export function openStore(path) {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(d.id, d.subjectKind, d.subjectKey, d.status, d.owner ?? null, d.reviewDue ?? null,
       d.reason ?? null, d.policyRef ?? null, d.decidedBy ?? null, d.decidedAt, d.createdAt, d.updatedAt);
+    recordDecisionHistory(d);
+  }
+
+  // Append the revision to the history table at write time (2026-12-26
+  // review §5): the live row is overwritten by an update, so "who approved
+  // what before" must live here. Append-only, never updated or pruned.
+  function recordDecisionHistory(d) {
+    db.prepare(
+      `INSERT INTO decisions_history (decision_id, subject_kind, subject_key, status, owner,
+                                      review_due, reason, policy_ref, decided_by, decided_at,
+                                      created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(d.id, d.subjectKind, d.subjectKey, d.status, d.owner ?? null, d.reviewDue ?? null,
+      d.reason ?? null, d.policyRef ?? null, d.decidedBy ?? null, d.decidedAt, d.createdAt, d.updatedAt);
+  }
+
+  function decisionHistory(id) {
+    return db
+      .prepare('SELECT * FROM decisions_history WHERE decision_id = ? ORDER BY seq ASC')
+      .all(id)
+      .map((r) => ({
+        seq: r.seq,
+        subject: { kind: r.subject_kind, key: r.subject_key },
+        status: r.status,
+        owner: r.owner,
+        reviewDue: r.review_due,
+        reason: r.reason,
+        policyRef: r.policy_ref,
+        decidedBy: r.decided_by,
+        decidedAt: r.decided_at,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+      }));
   }
 
   function decisionById(id) {
@@ -579,13 +691,19 @@ export function openStore(path) {
   }
 
   function replaceDecision(d) {
-    return db.prepare(
+    // The subject columns are updated too (2026-12-26 review §4): leaving
+    // them out meant the API answered with the new subject while the
+    // stored row kept the old one.
+    const n = db.prepare(
       `UPDATE decisions
-          SET status = ?, owner = ?, review_due = ?, reason = ?, policy_ref = ?,
-              decided_by = ?, decided_at = ?, updated_at = ?
+          SET subject_kind = ?, subject_key = ?, status = ?, owner = ?, review_due = ?,
+              reason = ?, policy_ref = ?, decided_by = ?, decided_at = ?, updated_at = ?
         WHERE id = ?`
-    ).run(d.status, d.owner ?? null, d.reviewDue ?? null, d.reason ?? null, d.policyRef ?? null,
-      d.decidedBy ?? null, d.decidedAt, d.updatedAt, d.id).changes;
+    ).run(d.subjectKind, d.subjectKey, d.status, d.owner ?? null, d.reviewDue ?? null,
+      d.reason ?? null, d.policyRef ?? null, d.decidedBy ?? null, d.decidedAt, d.updatedAt, d.id).changes;
+    // The overwritten state survives only here: append the revision.
+    if (n) recordDecisionHistory(d);
+    return n;
   }
 
   // --- heartbeats -----------------------------------------------------------
@@ -627,8 +745,10 @@ export function openStore(path) {
     listEnrollmentTokens,
     revokeEnrollmentToken,
     enrollmentTokenByHash,
+    recordEnrollmentUse,
     enrollDevice,
     deviceByCredentialHash,
+    deviceByDeviceId,
     touchDevice,
     listDevices,
     revokeDevice,
@@ -637,6 +757,7 @@ export function openStore(path) {
     decisionById,
     listDecisions,
     replaceDecision,
+    decisionHistory,
     recordHeartbeat,
     listHeartbeats,
     close,

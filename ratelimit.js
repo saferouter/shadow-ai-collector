@@ -25,8 +25,12 @@ export function createRateLimiter(eventsPerMinute = RATE_EVENTS) {
 
   return {
     /**
-     * Rejected requests consume nothing: a rejected batch must not poison
-     * the rest of the window for smaller legitimate flushes.
+     * Rejected batches consume nothing beyond the events they carried:
+     * since the 2026-12-26 review, every event in a batch (valid or
+     * invalid) is charged to the key's budget, so a hostile reporter
+     * cannot drive unbounded rejection writes past the limiter for free.
+     * A too-big *batch* (413, answered before any counting) still
+     * consumes nothing.
      */
     allow(key, events) {
       const now = Date.now();

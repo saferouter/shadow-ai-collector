@@ -6,6 +6,13 @@
 #
 # Only Caddy publishes ports; the collector stays on the internal bridge and
 # is reachable only through the proxy. Nothing in server.js changes.
+#
+# SAM_TOKEN is the fleet's shared ingest token: once every device has
+# enrolled, consider rotating it to a random value you never hand out
+# (leaving SAM_TOKEN_PREVIOUS empty). Ingest then effectively requires
+# device credentials — the collector already refuses shared-token events
+# and heartbeats that claim an enrolled deviceId, so an ungiven token
+# closes the last impersonation path.
 
 services:
   collector:

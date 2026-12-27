@@ -169,6 +169,13 @@ paths:
         badge that POST /events accepts in the same Authorization header.
         Collectors store only hashes of both, show the plaintext once, and
         refuse a revoked device until an administrator allows re-enrollment.
+        An invitation carries a use limit (single-use by default); a spent
+        invitation is refused like a revoked one. Replacing an
+        already-enrolled device's credential requires the request to carry
+        that device's CURRENT credential (or, for a revoked device, an
+        administrator's allow-reenrollment), so an invitation plus a known
+        deviceId cannot take a device over. Revoking a device also revokes
+        the invitation that enrolled it.
         The reference agent's contract (request fields, credential binding,
         failure semantics) is docs/ENROLLMENT.md in the agent repo.
       security: [{ bearerAuth: [] }]
@@ -189,12 +196,12 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '401':
-          description: The enrollment token is missing, unknown, expired or revoked.
+          description: The enrollment token is missing, unknown, expired, revoked or spent (use limit reached).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '403':
-          description: The device was revoked and an administrator has not allowed re-enrollment.
+          description: The device was revoked and an administrator has not allowed re-enrollment, or re-enrollment of a live device was attempted without its current credential.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -334,8 +341,14 @@ components:
         deviceId:
           type: string
           minLength: 1
-          maxLength: 200
-          description: The agent's per-profile id, the same value its events carry.
+          maxLength: 128
+          description: The agent's per-profile id, the same value its events carry (the event contract caps it at 128; a longer id would enroll and then have every event rejected).
+        credential:
+          type: string
+          description: |
+            The device's CURRENT credential — required when re-enrolling an
+            already-enrolled, non-revoked device, so the invitation alone
+            cannot replace its credential. First enrollments omit it.
         agentVersion:
           type: string
           maxLength: 100

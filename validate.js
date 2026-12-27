@@ -155,7 +155,16 @@ export function validateEvent(raw, now = new Date()) {
   // the timeline roughly right and the event count exact. A *future* ts is
   // clamped to receive time: a far-future timestamp would otherwise never
   // age out of the 24h/7d windows nor ever be removed by retention.
-  const parsed = raw.ts === undefined || raw.ts === null ? NaN : new Date(raw.ts).getTime();
+  // Only strings and numbers are parsed: `new Date(obj)` throws for objects
+  // with no primitive conversion ({"toString": 1}), which would surface as
+  // a 500 instead of a validation error (2026-12-26 review, Low).
+  if (raw.ts !== undefined && raw.ts !== null &&
+      typeof raw.ts !== 'string' && typeof raw.ts !== 'number') {
+    errors.push('ts: must be an ISO 8601 timestamp or a number');
+  }
+  const parsed = typeof raw.ts === 'string' || typeof raw.ts === 'number'
+    ? new Date(raw.ts).getTime()
+    : NaN;
   if (Number.isFinite(parsed)) {
     event.ts = parsed > now.getTime() + FUTURE_SKEW_MS ? now.toISOString() : new Date(parsed).toISOString();
   } else {
@@ -173,6 +182,17 @@ export function validateEvent(raw, now = new Date()) {
       const classes = {};
       let bad = false;
       for (const k of keys) {
+        // The key is checked BEFORE the value, and never appears in an
+        // error message unvalidated (2026-12-26 review §1): testing the
+        // value first put the unchecked key into the rejection reason,
+        // which a hostile reporter could fill with attacker-chosen text
+        // that the store then persisted. Once the key passes the charset
+        // check it is a bounded, lowercase class name, safe to name.
+        if (!CLASS_KEY_RE.test(k)) {
+          errors.push('classes: keys must be lowercase class names (letters, digits, _ -)');
+          bad = true;
+          break;
+        }
         const v = raw.classes[k];
         if (!isSafeCount(v, MAX_COUNT)) {
           errors.push(`classes.${k}: must be a non-negative integer (max ${MAX_COUNT})`);
@@ -181,11 +201,6 @@ export function validateEvent(raw, now = new Date()) {
         }
         // Class names join hostnames in Slack alerts and CSV cells; the
         // engine's own keys are lowercase words (pan, aadhaar, creditcard…).
-        if (!CLASS_KEY_RE.test(k)) {
-          errors.push(`classes.${k}: must be a lowercase class name (letters, digits, _ -)`);
-          bad = true;
-          break;
-        }
         classes[k] = v;
       }
       if (!bad) event.classes = classes;
@@ -241,14 +256,16 @@ export function validateEvent(raw, now = new Date()) {
         const strongClasses = {};
         let bad = false;
         for (const k of keys) {
-          const v = raw.strongClasses[k];
-          if (!isSafeCount(v, MAX_COUNT)) {
-            errors.push(`strongClasses.${k}: must be a non-negative integer (max ${MAX_COUNT})`);
+          // Same rule as classes: validate the key first, never echo an
+          // unchecked key into a rejection reason.
+          if (!CLASS_KEY_RE.test(k)) {
+            errors.push('strongClasses: keys must be lowercase class names (letters, digits, _ -)');
             bad = true;
             break;
           }
-          if (!CLASS_KEY_RE.test(k)) {
-            errors.push(`strongClasses.${k}: must be a lowercase class name (letters, digits, _ -)`);
+          const v = raw.strongClasses[k];
+          if (!isSafeCount(v, MAX_COUNT)) {
+            errors.push(`strongClasses.${k}: must be a non-negative integer (max ${MAX_COUNT})`);
             bad = true;
             break;
           }

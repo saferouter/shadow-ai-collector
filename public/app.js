@@ -25,22 +25,34 @@ function fmtTime(iso) {
 }
 
 // Reads are guarded by SAM_ADMIN_TOKEN; the browser holds the token in
-// sessionStorage for the session only and is asked for it on demand.
+// sessionStorage for the session only and is asked for it on demand — but
+// only on a user-triggered load (initial load, Refresh click). The 30s
+// background refresh never prompts: a mistyped token used to raise the
+// prompt dialog every refresh cycle until the window was closed.
+let prompting = false;
+
 function authHeaders() {
   const t = sessionStorage.getItem('samAdminToken');
   return t ? { authorization: `Bearer ${t}` } : {};
 }
 
-async function fetchJson(url, retried = false) {
+async function fetchJson(url, interactive = false) {
   const res = await fetch(url, { headers: authHeaders() });
-  if ((res.status === 401 || res.status === 403) && !retried) {
-    const token = window.prompt(
-      'Admin token for reads — the operator\'s SAM_ADMIN_TOKEN, separate from the ' +
-      'browser ingest token (explained at the top of this page):'
-    );
-    if (token !== null) {
-      sessionStorage.setItem('samAdminToken', token);
-      return fetchJson(url, true);
+  if ((res.status === 401 || res.status === 403) && interactive && !prompting) {
+    prompting = true;
+    try {
+      const token = window.prompt(
+        'Admin token for reads — the operator\'s SAM_ADMIN_TOKEN, separate from the ' +
+        'browser ingest token (explained at the top of this page):'
+      );
+      if (token !== null) {
+        sessionStorage.setItem('samAdminToken', token);
+        // One retry with the new token; if it still fails, the error banner
+        // below says so and the next Refresh click prompts again.
+        return await fetchJson(url, false);
+      }
+    } finally {
+      prompting = false;
     }
   }
   if (!res.ok) throw new Error(`${url} → HTTP ${res.status}`);
@@ -115,11 +127,11 @@ function showError(message) {
   el.classList.remove('hidden');
 }
 
-async function load() {
+async function load(interactive = false) {
   try {
     const [stats, flagged] = await Promise.all([
-      fetchJson('/api/stats?days=30'),
-      fetchJson('/api/events?limit=50&flagged=1'),
+      fetchJson('/api/stats?days=30', interactive),
+      fetchJson('/api/events?limit=50&flagged=1', interactive),
     ]);
     renderCards(stats);
     renderBySite(stats.bySite);
@@ -142,6 +154,6 @@ async function load() {
   }
 }
 
-$('#refresh').addEventListener('click', load);
-load();
+$('#refresh').addEventListener('click', () => load(true));
+load(true);
 setInterval(load, REFRESH_MS);

@@ -52,13 +52,20 @@ not implement it is still conformant; the reference agent keeps working with
 the shared token. When implemented, the rules are:
 
 - the enrollment token is never accepted as an ingest bearer;
+- invitations are use-limited (single-use by default): a spent invitation
+  enrolls nothing, so a copy of it cannot mint extra credentials;
 - only hashes of enrollment tokens and device credentials are stored; the
   plaintext credential is returned once;
 - a re-enrollment replaces the device's credential in place (the old one
-  stops working) and keeps the device row;
+  stops working) and keeps the device row — and requires the device's
+  CURRENT credential, so an invitation plus a known deviceId cannot take
+  a device over;
 - a revoked device is refused at `/enroll` until an administrator allows
-  re-enrollment;
-- the shared ingest token keeps working alongside (the migration path).
+  re-enrollment, and revoking a device also revokes the invitation that
+  enrolled it;
+- the shared ingest token keeps working alongside (the migration path),
+  but only for device ids that are not enrolled: events or heartbeats
+  claiming an enrolled deviceId require that device's own credential.
 
 The conformance suite does not cover it, because a deployment that omits it
 is valid. The reference implementation's admin endpoints and the agent's

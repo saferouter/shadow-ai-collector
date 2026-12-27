@@ -9,10 +9,12 @@
  * events do not contain in the first place.
  *
  * Fire-and-forget by contract: the caller must not block the ingest response
- * on notification delivery. All errors are caught and returned as results,
- * so a dead webhook can never break ingestion; there is no retry here on
- * purpose — the next blocked batch re-notifies anyway, and alert fatigue
- * from retry storms is worse than a missed duplicate.
+ * on notification delivery, but the resolved results say what happened —
+ * each delivery reports ok / HTTP status / error, and the caller logs the
+ * failures (a dead webhook used to fail silently forever; 2026-12-26
+ * review §8). Each attempt is bounded by a 10s timeout. There is no retry
+ * here on purpose — the next blocked batch re-notifies anyway, and alert
+ * fatigue from retry storms is worse than a missed duplicate.
  */
 
 /**
@@ -35,22 +37,32 @@ export function notifyWebhooks({ events, fetchImpl, slackUrl, teamsUrl }) {
   if (blocked.length === 0) return Promise.resolve([]);
 
   const targets = [];
-  if (slackUrl) targets.push({ name: 'slack', url: slackUrl });
-  if (teamsUrl) targets.push({ name: 'teams', url: teamsUrl });
+  if (slackUrl) targets.push({ name: 'slack', url: slackUrl, format: 'slack' });
+  if (teamsUrl) targets.push({ name: 'teams', url: teamsUrl, format: 'teams' });
   if (targets.length === 0) return Promise.resolve([]);
-
-  // Both Slack's incoming webhooks and Teams' connectors accept a plain
-  // `text` field, which keeps one summary builder for both.
-  const text = summarize(blocked);
-  const body = JSON.stringify({ text });
 
   return Promise.allSettled(
     targets.map(async (target) => {
       try {
+        // The summary is escaped for whichever surface renders it: Slack
+        // expands markup entities, an Adaptive Card TextBlock shows plain
+        // text (markdown only).
+        const summary = summarize(blocked);
+        // Slack's incoming webhooks accept a plain `text` field. Teams'
+        // Office 365 connectors did too, but Microsoft scheduled those for
+        // retirement (May 2026); their Workflows replacement requires an
+        // Adaptive Card, so Teams gets one (2026-12-26 review §9) carrying
+        // the same summary.
+        const body = target.format === 'teams'
+          ? JSON.stringify(teamsCard(summary))
+          : JSON.stringify({ text: slackEscape(summary) });
+        // A dead webhook endpoint must not hold the process: 10s and the
+        // delivery is marked failed (the next blocked batch re-notifies).
         const res = await doFetch(target.url, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body,
+          signal: AbortSignal.timeout ? AbortSignal.timeout(10_000) : undefined,
         });
         return { target: target.name, ok: res.ok, status: res.status };
       } catch (err) {
@@ -58,6 +70,24 @@ export function notifyWebhooks({ events, fetchImpl, slackUrl, teamsUrl }) {
       }
     })
   ).then((settled) => settled.map((s) => s.value));
+}
+
+// Minimal Adaptive Card 1.4 envelope for a Teams Workflows webhook.
+function teamsCard(text) {
+  return {
+    type: 'message',
+    attachments: [
+      {
+        contentType: 'application/vnd.microsoft.card.adaptive',
+        content: {
+          type: 'AdaptiveCard',
+          version: '1.4',
+          $schema: 'http://adaptivecards.io/schemas/adaptive-card.json',
+          body: [{ type: 'TextBlock', wrap: true, text }],
+        },
+      },
+    ],
+  };
 }
 
 const MAX_LISTED = 5; // per dimension; the rest collapses into "+N more"
@@ -73,10 +103,14 @@ function summarize(blocked) {
   }
   const sitesPart = topList(sites);
   const classesPart = classes.size ? ` · top classes: ${topList(classes)}` : '';
-  // Escape Slack's markup entities: a stray "<!channel>" in reported data
-  // would otherwise ping the whole channel, and "&" could start an entity.
-  // (Site and class validation already make this unlikely; defense in depth.)
-  return `Shadow AI Monitor: ${blocked.length} blocked event(s) · sites: ${sitesPart}${classesPart}`
+  return `Shadow AI Monitor: ${blocked.length} blocked event(s) · sites: ${sitesPart}${classesPart}`;
+}
+
+// Escape Slack's markup entities: a stray "<!channel>" in reported data
+// would otherwise ping the whole channel, and "&" could start an entity.
+// (Site and class validation already make this unlikely; defense in depth.)
+function slackEscape(text) {
+  return text
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;');
