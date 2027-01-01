@@ -1,6 +1,6 @@
 {
   "name": "shadow-ai-collector",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Self-hosted collector for Shadow AI Monitor metadata events: ingest, SQLite storage, dashboard, CSV and OCSF export.",
   "type": "module",
   "main": "server.js",
